@@ -1,0 +1,48 @@
+# Render Blueprint for the AC server (server/). Render -> New -> Blueprint -> pick this repo.
+# Values marked "sync: false" are secrets: Render asks for them when the Blueprint is created.
+services:
+  - type: web
+    name: smart-home-ac
+    runtime: python
+    plan: free
+    region: frankfurt  # closest to Israel and to the EMQX broker (eu-central-1)
+    rootDir: server
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+
+      - key: YEMOT_KEY
+        sync: false
+      - key: YEMOT_TOKEN
+        sync: false
+      - key: YEMOT_REC_DIR
+        value: /9
+
+      - key: ADMIN_PASSWORD
+        sync: false
+      # The free plan has no persistent disk: phones.json resets to ALLOWED_PHONES on every
+      # deploy/restart. Keep the permanent numbers here (comma-separated).
+      - key: ALLOWED_PHONES
+        sync: false
+
+      # No NetFree on Render, so plain MQTT over TLS (8883).
+      - key: MQTT_HOST
+        sync: false
+      - key: MQTT_USER
+        sync: false
+      - key: MQTT_PASSWORD
+        sync: false
+      - key: MQTT_TRANSPORT
+        value: tcp
+      - key: MQTT_PORT
+        value: "8883"
+      - key: DEVICE_ID
+        sync: false

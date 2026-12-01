@@ -11,6 +11,11 @@
 #define MQTT_PORT      8883            // 8883 = TLS
 #define MQTT_USER      "esp32-ac"
 #define MQTT_PASSWORD  "change-me"
+// Behind a filtering proxy (e.g. NetFree) plain MQTT on 8883 is held up; use MQTT
+// over WebSocket instead: set MQTT_WEBSOCKET to 1 and MQTT_PORT to the broker's
+// WebSocket TLS port (8084 on EMQX).
+#define MQTT_WEBSOCKET 0
+// #define MQTT_WS_PATH "/mqtt"
 
 // Unique name of this device; used in the MQTT topics:
 //   ac/<DEVICE_ID>/cmd     <- commands (JSON)

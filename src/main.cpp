@@ -30,6 +30,16 @@
 #error "Copy include/secrets.example.h to include/secrets.h and fill in your values"
 #endif
 
+#ifndef MQTT_WEBSOCKET
+#define MQTT_WEBSOCKET 0
+#endif
+#ifndef MQTT_WS_PATH
+#define MQTT_WS_PATH "/mqtt"
+#endif
+#if MQTT_WEBSOCKET
+#include "ws_client.h"
+#endif
+
 static const String TOPIC_CMD    = String("ac/") + DEVICE_ID + "/cmd";
 static const String TOPIC_STATUS = String("ac/") + DEVICE_ID + "/status";
 static const String TOPIC_ONLINE = String("ac/") + DEVICE_ID + "/online";
@@ -37,7 +47,12 @@ static const String TOPIC_ONLINE = String("ac/") + DEVICE_ID + "/online";
 IRac ac(IR_SEND_PIN);
 Preferences prefs;
 WiFiClientSecure tlsClient;
+#if MQTT_WEBSOCKET
+WsClient wsClient(tlsClient, MQTT_WS_PATH);
+PubSubClient mqtt(wsClient);
+#else
 PubSubClient mqtt(tlsClient);
+#endif
 
 decode_type_t acProtocol = decode_type_t::UNKNOWN;
 int16_t acModel = -1;  // -1 = library default model for the protocol
@@ -181,10 +196,10 @@ void printHelp() {
 void printStatus() {
   Serial.printf("WiFi: %s  IP: %s\n", WiFi.isConnected() ? "connected" : "disconnected",
                 WiFi.localIP().toString().c_str());
-  Serial.printf("MQTT: %s  topic: %s\n",
+  Serial.printf("MQTT: %s  via %s:%u  topic: %s\n",
                 !mqttConfigured() ? "not configured (MQTT_HOST in secrets.h)"
                 : mqtt.connected() ? "connected" : "disconnected",
-                TOPIC_CMD.c_str());
+                MQTT_WEBSOCKET ? "WebSocket" : "TCP", (unsigned)MQTT_PORT, TOPIC_CMD.c_str());
   Serial.printf("Protocol: %s  model: %d\n", typeToString(acProtocol).c_str(), acModel);
 }
 
@@ -218,6 +233,11 @@ void netTest() {
     Serial.printf("FAILED: %s\n", err);
   }
   tlsClient.stop();
+#if MQTT_WEBSOCKET
+  Serial.printf("4. WebSocket %s ... ", MQTT_WS_PATH);
+  if (wsClient.connect(MQTT_HOST, MQTT_PORT)) Serial.println("ok");  // prints the reason on failure
+  wsClient.stop();
+#endif
   Serial.printf("Free heap: %u\n", ESP.getFreeHeap());
 }
 

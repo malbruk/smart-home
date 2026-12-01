@@ -1,4 +1,4 @@
-"""Yemot HaMashiach -> Whisper -> Claude -> MQTT -> ESP32 air-conditioner bridge.
+"""Yemot HaMashiach -> speech-to-text -> Claude -> MQTT -> ESP32 air-conditioner bridge.
 
 Call flow (Yemot extension of type=api calls /yemot on every step):
   1. First request (no "rec1" param) -> we ask Yemot to record the caller into
@@ -30,8 +30,10 @@ from dotenv import load_dotenv
 
 load_dotenv()  # before importing modules that read env vars
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Request  # noqa: E402
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse  # noqa: E402
+from fastapi import Depends, FastAPI, Form, HTTPException, Request, UploadFile  # noqa: E402
+from fastapi.responses import (  # noqa: E402
+    HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse,
+)
 from fastapi.security import HTTPBasic, HTTPBasicCredentials  # noqa: E402
 from pydantic import BaseModel, ValidationError  # noqa: E402
 from starlette.concurrency import run_in_threadpool  # noqa: E402
@@ -43,12 +45,17 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("ac-server")
 
 YEMOT_KEY = os.environ["YEMOT_KEY"]  # shared secret, sent by Yemot via api_add_0=key=...
-YEMOT_TOKEN = os.environ["YEMOT_TOKEN"]  # "<system number>:<password>", for downloading recordings
+# For downloading recordings: a Yemot API key, or "<system number>:<password>"
+YEMOT_TOKEN = os.environ.get("YEMOT_API_KEY") or os.environ["YEMOT_TOKEN"]
 YEMOT_REC_DIR = os.environ.get("YEMOT_REC_DIR", "/9")  # Yemot folder for recordings
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
 DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
 MQTT_HOST = os.environ["MQTT_HOST"]
-MQTT_PORT = int(os.environ.get("MQTT_PORT", "8883"))
+# "websockets" (port 8084 on EMQX) passes through filtering proxies such as NetFree,
+# which hold up plain MQTT on 8883.
+MQTT_TRANSPORT = os.environ.get("MQTT_TRANSPORT", "tcp")
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "8084" if MQTT_TRANSPORT == "websockets" else "8883"))
+MQTT_WS_PATH = os.environ.get("MQTT_WS_PATH", "/mqtt")
 MQTT_USER = os.environ["MQTT_USER"]
 MQTT_PASSWORD = os.environ["MQTT_PASSWORD"]
 DEVICE_ID = os.environ.get("DEVICE_ID", "livingroom")
@@ -161,10 +168,15 @@ class Mqtt:
         self._pending: dict[str, tuple[threading.Event, dict]] = {}
         self._lock = threading.Lock()
         self.device_online = False
-        c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"ac-server-{uuid.uuid4().hex[:8]}")
+        self.connected = False  # to the broker; distinct from the device being online
+        c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"ac-server-{uuid.uuid4().hex[:8]}",
+                        transport=MQTT_TRANSPORT)
+        if MQTT_TRANSPORT == "websockets":
+            c.ws_set_options(path=MQTT_WS_PATH)
         c.username_pw_set(MQTT_USER, MQTT_PASSWORD)
         c.tls_set(cert_reqs=ssl.CERT_REQUIRED)
         c.on_connect = self._on_connect
+        c.on_disconnect = self._on_disconnect
         c.on_message = self._on_message
         c.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
         c.loop_start()
@@ -172,7 +184,14 @@ class Mqtt:
 
     def _on_connect(self, client, userdata, flags, reason_code, properties):
         log.info("MQTT connected: %s", reason_code)
+        if reason_code.is_failure:
+            return
+        self.connected = True
         client.subscribe([(TOPIC_STATUS, 1), (TOPIC_ONLINE, 1)])
+
+    def _on_disconnect(self, client, userdata, flags, reason_code, properties):
+        log.warning("MQTT disconnected: %s", reason_code)
+        self.connected = False
 
     def _on_message(self, client, userdata, msg):
         payload = msg.payload.decode("utf-8", "replace")
@@ -239,6 +258,29 @@ def describe(cmd: AcCommand) -> str:
     return f"המזגן הודלק על {cmd.temp} מעלות במצב {MODE_HE[cmd.mode]}"
 
 
+def execute(text: str) -> tuple[AcCommand | None, str | None]:
+    """Parses the transcribed request and sends it to the device.
+
+    Returns (parsed command, reply to speak). The reply is None if the request was not
+    understood, so the caller can ask again.
+    """
+    cmd = parse_command(text) if text else None
+    if cmd is None or not cmd.understood:
+        return cmd, None
+    command = cmd.model_dump(exclude={"understood"})
+    log.info("Command: %s", command)
+    if not bus.connected:
+        log.warning("Not connected to the MQTT broker; command not sent")
+        return cmd, "השרת לא מחובר לשרת ההודעות. הפקודה לא נשלחה"
+    ack = bus.send(command)
+    if ack is None:
+        return cmd, "המזגן לא הגיב. בדקו שהבקר מחובר"
+    if not ack.get("ok"):
+        log.warning("Device error: %s", ack)
+        return cmd, "הייתה שגיאה בשליחת הפקודה למזגן"
+    return cmd, describe(cmd)
+
+
 # ---------------------------------------------------------------- HTTP: Yemot
 
 app = FastAPI()
@@ -246,7 +288,7 @@ app = FastAPI()
 
 @app.get("/health")
 def health():
-    return {"ok": True, "device_online": bus.device_online}
+    return {"ok": True, "mqtt_connected": bus.connected, "device_online": bus.device_online}
 
 
 @app.api_route("/yemot", methods=["GET", "POST"])
@@ -270,7 +312,9 @@ async def yemot(request: Request):
     # The latest recording is the highest recN Yemot has sent so far.
     attempt = max((n for n in range(1, MAX_ATTEMPTS + 1) if f"rec{n}" in params), default=0)
     if attempt == 0:
-        return ask_recording(call_id, 1, "מה לעשות עם המזגן")
+        return ask_recording(call_id, 1, "היי, כאן המזגן החכם שלכם. חם לכם או קר לכם, תגידו לי מה בא לכם. "
+                             "למשל, תדליק על עשרים ושלוש בקירור, או פשוט, תכבה. "
+                             "ואני כבר אדאג לכל השאר. דברו אחרי הצליל")
 
     path = f"{YEMOT_REC_DIR}/{record_file_name(call_id, attempt)}.wav"
     log.info("Call %s from %s: rec%d=%r, downloading %s",
@@ -282,21 +326,16 @@ async def yemot(request: Request):
         return end("הייתה שגיאה בעיבוד ההקלטה")
     log.info("Transcribed: %s", text)
 
-    cmd = await run_in_threadpool(parse_command, text) if text else None
-    if cmd is None or not cmd.understood:
+    try:
+        _, reply = await run_in_threadpool(execute, text)
+    except Exception:
+        log.exception("Command processing failed")
+        return end("הייתה שגיאה בעיבוד הבקשה")
+    if reply is None:
         if attempt < MAX_ATTEMPTS:
-            return ask_recording(call_id, attempt + 1, "לא הבנתי. נסו שוב")
+            return ask_recording(call_id, attempt + 1, "אופס, לא הצלחתי להבין. נסו שוב, ותגידו לי מה לעשות עם המזגן")
         return end("לא הבנתי את הבקשה")
-
-    command = cmd.model_dump(exclude={"understood"})
-    log.info("Command: %s", command)
-    ack = await run_in_threadpool(bus.send, command)
-    if ack is None:
-        return end("המזגן לא הגיב. בדקו שהבקר מחובר")
-    if not ack.get("ok"):
-        log.warning("Device error: %s", ack)
-        return end("הייתה שגיאה בשליחת הפקודה למזגן")
-    return end(describe(cmd))
+    return end(reply)
 
 
 # ---------------------------------------------------------------- HTTP: admin page
@@ -331,7 +370,85 @@ ADMIN_PAGE = """<!doctype html>
 <h2>התקשרו לאחרונה ונדחו</h2>
 <ul>{rejected}</ul>
 <p class="muted">מצב הבקר: {online}</p>
+{test}
 </body></html>"""
+
+# Kept out of ADMIN_PAGE so its braces don't need escaping for str.format.
+TEST_SECTION = f"""
+<h2>בדיקה בלי טלפון</h2>
+<p class="muted">מקליטים הוראה, והיא עוברת את אותו תהליך כמו הקלטה מהקו:
+ תמלול, Claude ושליחה למזגן. עד {MAX_RECORD_S} שניות.</p>
+<button id="rec" type="button">התחלת הקלטה</button>
+<dl id="out"></dl>
+<style>
+ #rec {{ font-size: 1rem; padding: .5rem 1rem; }}
+ #rec.on {{ background: #c00; color: #fff; }}
+ dt {{ font-weight: bold; margin-top: .6rem; }} dd {{ margin: 0; }}
+</style>
+<script>
+const btn = document.getElementById('rec'), out = document.getElementById('out');
+let recorder = null, timer = null;
+
+function show(rows) {{
+  out.replaceChildren();
+  for (const [k, v] of rows) {{
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = k; dd.textContent = v;
+    out.append(dt, dd);
+  }}
+}}
+
+async function send(blob) {{
+  const ext = blob.type.includes('ogg') ? 'ogg' : blob.type.includes('mp4') ? 'mp4' : 'webm';
+  const body = new FormData();
+  body.append('audio', blob, 'recording.' + ext);
+  show([['', 'מעבד...']]);
+  try {{
+    const r = await fetch('admin/test', {{method: 'POST', body}});
+    const raw = await r.text();
+    let j;
+    try {{ j = JSON.parse(raw); }} catch {{ j = {{error: `${{r.status}}: ${{raw.slice(0, 200)}}`}}; }}
+    if (!r.ok) {{
+      const rows = [['שגיאה', j.error || r.status]];
+      if (j.text) rows.unshift(['תמלול', j.text]);
+      return show(rows);
+    }}
+    show([
+      ['תמלול', j.text || '(ריק)'],
+      ['פקודה', j.command ? JSON.stringify(j.command) : '(אין)'],
+      ['תשובה למתקשר', j.reply],
+    ]);
+  }} catch (e) {{
+    show([['שגיאה', e.message]]);
+  }}
+}}
+
+btn.onclick = async () => {{
+  if (recorder) return recorder.stop();
+  let stream;
+  try {{
+    stream = await navigator.mediaDevices.getUserMedia({{audio: true}});
+  }} catch (e) {{
+    return show([['אין גישה למיקרופון', e.message]]);
+  }}
+  const chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = async () => {{
+    clearTimeout(timer);
+    stream.getTracks().forEach(t => t.stop());
+    const type = recorder.mimeType || 'audio/webm';
+    recorder = null;
+    btn.textContent = 'התחלת הקלטה'; btn.classList.remove('on'); btn.disabled = true;
+    await send(new Blob(chunks, {{type}}));
+    btn.disabled = false;
+  }};
+  recorder.start();
+  timer = setTimeout(() => recorder && recorder.stop(), {MAX_RECORD_S * 1000});
+  btn.textContent = 'סיום הקלטה'; btn.classList.add('on');
+  show([['', 'מקליט...']]);
+}};
+</script>"""
 
 
 def _row(phone: str, action: str, label: str) -> str:
@@ -347,8 +464,37 @@ def admin(error: str = ""):
         allowed=allowed or '<li class="muted">אין מספרים</li>',
         rejected=rejected or '<li class="muted">אין</li>',
         error='<p style="color:#b00">מספר לא תקין</p>' if error else "",
-        online="מחובר" if bus.device_online else "לא מחובר",
+        online=("מחובר" if bus.device_online else "לא מחובר") if bus.connected
+               else "לא ידוע: השרת לא מחובר לשרת ה־MQTT",
+        test=TEST_SECTION,
     )
+
+
+@app.post("/admin/test", dependencies=[Depends(admin_auth)])
+async def admin_test(audio: UploadFile):
+    """Runs a browser recording through the same pipeline as a call recording."""
+    data = await audio.read()
+    try:
+        text = await run_in_threadpool(stt.transcribe, data, audio.filename or "recording.webm")
+    except Exception:
+        log.exception("Admin test: transcription failed")
+        return JSONResponse({"error": "התמלול נכשל, פרטים בלוג של השרת"}, status_code=502)
+    log.info("Admin test transcribed: %s", text)
+    try:
+        cmd, reply = await run_in_threadpool(execute, text)
+    except Exception as e:
+        log.exception("Admin test: command processing failed")
+        if isinstance(e, anthropic.APIStatusError):  # e.g. no credits, bad key, overloaded
+            detail = e.body.get("error", {}).get("message") if isinstance(e.body, dict) else None
+            msg = f"Claude נכשל ({e.status_code}): {detail or e.message}"
+        else:
+            msg = "עיבוד הבקשה נכשל, פרטים בלוג של השרת"
+        return JSONResponse({"error": msg, "text": text}, status_code=502)
+    return {
+        "text": text,
+        "command": cmd.model_dump() if cmd else None,
+        "reply": reply or "לא הבנתי את הבקשה",
+    }
 
 
 @app.post("/admin/add", dependencies=[Depends(admin_auth)])
